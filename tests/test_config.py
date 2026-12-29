@@ -18,9 +18,9 @@ def test_defaults_are_safe_for_a_small_laptop():
     assert set(c.allowed_commands) == {"python", "python3", "pytest"}
 
 
-def test_agentic_coding_thinks_by_default():
+def test_thinking_is_off_by_default():
     c = Config()
-    assert c.think is True and c.think_level in ("low", "medium", "high")
+    assert c.think is False and c.think_level in ("low", "medium", "high")
     assert c.num_predict_tests <= c.num_predict and c.num_predict_body <= c.num_predict
 
 
