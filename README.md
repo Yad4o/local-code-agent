@@ -5,8 +5,8 @@
 An **offline, resource-safe coding agent** for small local models (built for a
 laptop with a 2 GB GPU running Ollama + Qwen 0.8B Q4). You write a **structured
 plan**; the agent builds it step by step, the way you pair with an AI: **tests
-first, implement, run the tests, commit.** No internet, no dependencies (Python
-standard library only).
+first, implement, run the tests, commit.** Works offline, no dependencies (Python
+standard library only); an NVIDIA key adds optional cloud help.
 
 ## Why it is built this way
 
@@ -29,6 +29,55 @@ for each plan step:
   3. tests green -> git commit exactly this step's files, save progress
   any failure -> every file of the step is rolled back; nothing half-written is left behind
 ```
+
+## Tutorial: from zero to a built project
+
+**1. Install** (once)
+
+```bash
+sudo apt install -y git python3-venv
+git clone https://github.com/Yad4o/local-code-agent && cd local-code-agent
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev]" ruff
+ollama pull qwen3.5:4b
+```
+
+**2. Add the cloud key** (optional; get one at build.nvidia.com)
+
+```bash
+nano ~/.codeagent.env          # add the line: NVIDIA_API_KEY=nvapi-...
+chmod 600 ~/.codeagent.env
+```
+
+**3. Check the laptop and the model**
+
+```bash
+codeagent doctor
+codeagent smoke --tries 5      # want at least 3/5
+```
+
+**4. Plan** (cloud)
+
+```bash
+codeagent plan "a todo list core: add, complete, delete and list tasks" --out todo.json
+codeagent check todo.json      # read the plan before running it
+```
+
+**5. Build** (local model; cloud only for steps it fails)
+
+```bash
+codeagent run todo.json --workspace ~/agent-projects/todo --live
+cd ~/agent-projects/todo && git log --oneline && python -m pytest -q
+```
+
+Next time, start with `source .venv/bin/activate` inside the repo.
+
+**What the cloud sees:** your goal text when planning; for a failed step, its description, tests,
+code and test output. Prompts that look like they contain a secret are not sent. `CODEAGENT_CLOUD=false`
+keeps everything offline. `CODEAGENT_CLOUD_MODEL` picks another model from build.nvidia.com.
+
+**If something fails:** read `<workspace>/.codeagent/FAILURES.md` or `transcript.md`. If the laptop
+pauses for low memory, close the browser; 4B needs much more RAM than 0.8B.
 
 ## Quick start (Ubuntu)
 
@@ -54,7 +103,7 @@ again, finished steps are skipped), `4` workspace busy.
 
 ## Thinking
 
-Agentic coding needs the model to reason before it writes code, so `think` is **on** by default
+Agentic coding needs the model to reason before it writes code, so `think` is **off** by default (set `CODEAGENT_THINK=true` to turn it on)
 (`think_level = high` for models that take a level, such as gpt-oss; other models take on/off).
 Thinking tokens count against `num_predict`, so the defaults are larger (4096 / 2048) than for a
 non-thinking model. If a reply ends with "used all N tokens thinking", raise `CODEAGENT_NUM_PREDICT`
@@ -177,9 +226,9 @@ Defaults are tuned for a 2 GB GPU / 12 GB RAM laptop. There is no config file ye
 
 | variable | default | meaning |
 |---|---|---|
-| `CODEAGENT_MODEL` | `qwen3.5:0.8b` | name from `ollama list` |
+| `CODEAGENT_MODEL` | `qwen3.5:4b` | name from `ollama list` |
 | `CODEAGENT_BASE_URL` / `CODEAGENT_BACKEND` | `http://localhost:11434` / `ollama` | model server; backend `openai` for llama.cpp's server |
-| `CODEAGENT_THINK` / `CODEAGENT_THINK_LEVEL` | `true` / `high` | reasoning before code (see Thinking) |
+| `CODEAGENT_THINK` / `CODEAGENT_THINK_LEVEL` | `false` / `low` | reasoning before code (see Thinking) |
 | `CODEAGENT_NUM_CTX` / `CODEAGENT_NUM_PREDICT` | `8192` / `4096` | context / max tokens per call, thinking included |
 | `CODEAGENT_TEMPERATURE` | `0.2` | retries warm up by `RETRY_TEMPERATURE_STEP` (0.05) up to `MAX_RETRY_TEMPERATURE` (0.4) |
 | `CODEAGENT_MAX_ATTEMPTS` | `4` | retries per phase before a step is rolled back |

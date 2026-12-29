@@ -85,6 +85,7 @@ def test_the_prompt_says_what_is_already_imported():
 
 def test_body_steps_do_not_think_by_default_and_run_cooler(tmp_path, cfg):  # noqa: F811
     from tests.test_runner import BODY_OK
+    cfg.think = True
     llm = FakeLLM(BODY_OK)
     make_body_runner(tmp_path, llm, cfg)[0].run()
     assert llm.kwargs[0]["think"] is False
@@ -125,7 +126,7 @@ def test_prose_without_a_fence_is_still_rejected(tmp_path, cfg):  # noqa: F811
 
 def test_a_body_that_keeps_failing_is_retried_with_thinking_from_attempt_think_body_after(tmp_path, cfg):  # noqa: F811
     from tests.test_runner import BODY_BAD, BODY_OK
-    cfg.think_body_after = 3
+    cfg.think, cfg.think_body_after = True, 3
     bad2 = BODY_BAD.replace("return text", "return text.lower()")
     llm = FakeLLM(BODY_BAD, bad2, BODY_OK)
     make_body_runner(tmp_path, llm, cfg)[0].run()
@@ -134,7 +135,7 @@ def test_a_body_that_keeps_failing_is_retried_with_thinking_from_attempt_think_b
 
 def test_think_body_after_zero_never_turns_thinking_back_on(tmp_path, cfg):  # noqa: F811
     from tests.test_runner import BODY_BAD, BODY_OK
-    cfg.think_body_after = 0
+    cfg.think, cfg.think_body_after = True, 0
     llm = FakeLLM(BODY_BAD, BODY_BAD.replace("return text", "return text.lower()"), BODY_OK)
     make_body_runner(tmp_path, llm, cfg)[0].run()
     assert [k.get("think") for k in llm.kwargs[:3]] == [False, False, False]

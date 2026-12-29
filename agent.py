@@ -33,7 +33,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path, PurePosixPath
 from typing import Protocol
 from urllib.parse import urlparse
@@ -554,8 +554,8 @@ class Config:
     # --- model backend ---
     backend: str = "ollama"                     # "ollama" or "openai" (llama.cpp server etc.)
     base_url: str = "http://localhost:11434"
-    model: str = "qwen3.5-q4"                 # run `codeagent doctor` to list installed models
-    think: bool = True                          # agentic coding needs the model to reason before it writes code
+    model: str = "qwen3.5:4b"                 # run `codeagent doctor` to list installed models
+    think: bool = False                         # agentic coding needs the model to reason before it writes code
     think_level: str = "low"                   # low | medium | high; only models that support levels (gpt-oss) use it
     num_ctx: int = 16384                         # thinking tokens share the window with the prompt
     num_predict: int = 8192                     # max tokens per call, thinking included
@@ -581,6 +581,11 @@ class Config:
     keep_alive: str = "30m"                     # keep model loaded between calls
     request_timeout: float = 900.0              # thinking makes replies slower
     allow_remote_llm: bool = False              # False = refuse any non-local base_url (offline guarantee)
+    # --- cloud helper (used only when NVIDIA_API_KEY is set): writes plans, takes over failed steps ---
+    cloud: bool = True                          # False: stay fully offline even if a key is present
+    cloud_url: str = "https://integrate.api.nvidia.com"
+    cloud_model: str = "deepseek-ai/deepseek-v4.1-flash"
+    cloud_attempts: int = 2
     # --- agent loop ---
     max_attempts: int = 6                       # tries per phase (tests / implementation); calls without thinking are cheap
     max_test_rewrites: int = 2                  # times broken tests discovered while implementing are rewritten
@@ -1016,6 +1021,7 @@ def load_secrets(explicit: str | Path | None = None, project_dir: str | Path | N
 
 
 SECRET_PATTERNS: list[tuple[str, "re.Pattern[str]"]] = [
+    ("NVIDIA API key", re.compile(r"\bnvapi-[A-Za-z0-9_\-]{20,}")),
     ("GitHub token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b")),
     ("GitHub fine-grained token", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{40,}\b")),
     ("AWS access key id", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
@@ -1968,6 +1974,8 @@ def _check_url(cfg: Config) -> str:
 
 
 class _BaseClient:
+    api_key = ""
+
     def __init__(self, cfg: Config, *, sleep: Callable[[float], None] = time.sleep, retries: int = 2):
         self.cfg = cfg
         self.base = _check_url(cfg)
@@ -1977,9 +1985,10 @@ class _BaseClient:
     def _request(self, path: str, payload: dict | None,
                  on_chunk: Callable[[str, str], None] | None = None, guard: LoopGuard | None = None) -> dict:
         data = json.dumps(payload).encode() if payload is not None else None
+        auth = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
         req = urllib.request.Request(
             self.base + path, data=data, method="POST" if payload is not None else "GET",
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", **auth},
         )
         last: LLMError | None = None
         for attempt in range(self.retries + 1):
@@ -2128,13 +2137,55 @@ class OpenAIClient(_BaseClient):
         }
         if stop:
             payload["stop"] = stop
-        payload["chat_template_kwargs"] = {"enable_thinking": c.think and think is not False}   # llama.cpp; other servers ignore it
+        if not self.api_key:
+            payload["chat_template_kwargs"] = {"enable_thinking": c.think and think is not False}   # llama.cpp; other servers ignore it
         data = self._request("/v1/chat/completions", payload)
         try:
             choice = data["choices"][0]
             return self._finish(choice["message"]["content"], choice.get("finish_reason") == "length")
         except (KeyError, IndexError, TypeError) as e:
             raise LLMError("unexpected response shape from the server") from e
+
+
+class CloudClient(OpenAIClient):
+    """The hosted helper. Everything sent leaves the laptop, so prompts holding a secret are refused."""
+
+    def __init__(self, cfg: Config, *, api_key: str, **kw):
+        super().__init__(cfg, **kw)
+        self.api_key = api_key
+
+    def chat(self, messages: list[dict], **kw) -> Reply:
+        if any(scan_text(m["content"], (self.api_key,)) for m in messages):
+            raise LLMError("not sent to the cloud: the prompt contains what looks like a secret")
+        return super().chat(messages, **kw)
+
+
+def make_cloud(cfg: Config) -> CloudClient | None:
+    """None without a key (or with cloud=False): the agent then stays offline."""
+    key = os.environ.get("NVIDIA_API_KEY") or load_secrets().values.get("NVIDIA_API_KEY")
+    if not cfg.cloud or not key:
+        return None
+    if not cfg.cloud_url.startswith("https://"):
+        raise LLMError("cloud_url must start with https://")
+    return CloudClient(replace(cfg, backend="openai", base_url=cfg.cloud_url, model=cfg.cloud_model,
+                               allow_remote_llm=True, think=False), api_key=key)
+
+
+def generate_plan(llm: LLMClient, goal: str, *, guide: str, tries: int = 3) -> str:
+    """Ask for a plan and send the validator's complaints back until it parses."""
+    messages = [{"role": "system", "content": guide},
+                {"role": "user", "content": f"Write one plan for this project. Reply with only the plan JSON.\n\n{goal}"}]
+    for _ in range(tries):
+        reply = str(llm.chat(messages, num_predict=16000))
+        start, end = reply.find("{"), reply.rfind("}")
+        text = reply[start:end + 1]
+        try:
+            parse_plan(text)
+            return text
+        except PlanError as e:
+            messages += [{"role": "assistant", "content": reply},
+                         {"role": "user", "content": f"That plan is invalid: {e}. Reply with the corrected JSON only."}]
+    raise LLMError(f"no valid plan after {tries} tries")
 
 
 def make_client(cfg: Config, **kw) -> LLMClient:
@@ -2623,11 +2674,12 @@ class Runner:
                  guard=None, run_cmd=run_command, log: Callable[[str], None] | None = None,
                  sleep: Callable[[float], None] = time.sleep,
                  should_stop: Callable[[], bool] = lambda: False, live: LivePrinter | None = None,
-                 branch: str | None = None, plan_path: str | Path | None = None):
+                 branch: str | None = None, plan_path: str | Path | None = None, cloud: LLMClient | None = None):
         first = shlex.split(plan.test_command)[0]
         if first not in cfg.allowed_commands:
             raise PlanError(f"test_command {first!r} is not in allowed_commands {cfg.allowed_commands}")
         self.cfg, self.plan, self.ws, self.llm = cfg, plan, ws, llm
+        self.cloud = cloud
         self.guard = guard or ResourceGuard(cfg, ws.root)
         self.run_cmd = run_cmd
         self.log = log or (lambda m: None)
@@ -2856,6 +2908,9 @@ class Runner:
                 self._via = via
                 return
             output = self._last_output
+        if self.cloud and self._cloud(step, tests, output):
+            self._via = "cloud model"
+            return
         tail = output.strip().splitlines()[-1] if output.strip() else ""
         raise _Fail(f"tests still failing after {self.cfg.max_attempts} attempts"
                     + (f" and {self.cfg.rescue_attempts} repair tries" if step.signature and self.cfg.rescue else "")
@@ -2918,6 +2973,32 @@ class Runner:
             self._last_output = out
         return None
 
+    def _cloud(self, step: Step, tests: dict[str, str], output: str) -> bool:
+        """The local model gave up: let the cloud model try. An unreachable cloud is not a crash."""
+        for n in range(1, self.cfg.cloud_attempts + 1):
+            existing = self._read_many((*step.files, *step_context(step)))
+            prompt = build_impl_prompt(self.plan, step, tests, existing, self.cfg.max_context_chars, output,
+                                       None, self.cfg.context_view, self.lessons)
+            try:
+                text = self._ask(prompt, step=step, phase="cloud", attempt=n, llm=self.cloud)
+            except _Pause as e:
+                self._note(f"cloud model not used: {e}")
+                return False
+            if step.signature:
+                ok, output, _ = self._try_reply(step, tests, text)
+            else:
+                files, problems = self._collect(text, step.files)
+                if not problems:
+                    self._write(files)
+                    self._write(tests)
+                    problems = self._static_check(list(files))
+                res = None if problems else self._run_tests()
+                ok, output = bool(res and res.ok), res.output if res else _bullets(problems)
+            if ok:
+                return True
+            self._note(f"cloud attempt {n}: tests still failing")
+        return False
+
     # ------------------------------------------------------------------ pieces
     def _reset_skeleton(self, step: Step, tests: dict[str, str], output: str) -> tuple[str, bool]:
         """Start every skeleton step from a clean `pass` body, so leftovers of a killed or failed run never
@@ -2978,7 +3059,7 @@ class Runner:
 
     def _ask(self, messages: list[dict], *, step: Step, phase: str, attempt: int,
              num_predict: int | None = None, stop: list[str] | None = None, bump: float = 0.0,
-             think: bool | None = None) -> str:
+             think: bool | None = None, llm: LLMClient | None = None) -> str:
         if self.should_stop():
             raise _Pause("stop requested")
         ok = self.guard.wait_until_ok(on_wait=lambda r: self.log("   waiting for resources: " + "; ".join(r)),
@@ -3006,7 +3087,7 @@ class Runner:
                 self.transcript.chunk(kind, piece)
                 if self.live:
                     self.live.chunk(kind, piece)
-            text = self.llm.chat(messages, temperature=temperature, num_predict=num_predict,
+            text = (llm or self.llm).chat(messages, temperature=temperature, num_predict=num_predict,
                                  on_token=on_token, **extra)
             if self.live and not self.live.streamed:        # a backend that does not stream: show the whole reply now
                 self.live.chunk("content", str(text))
@@ -3230,6 +3311,24 @@ def cmd_check(args, out, **_):
         for w in lint_step(s):
             out(f"       warning: {w}")
     return EXIT_OK
+
+
+def cmd_plan(args, out, **_):
+    cloud = make_cloud(load_config())
+    if not cloud:
+        out("No cloud key. Put NVIDIA_API_KEY=... in ~/.codeagent.env (chmod 600).")
+        return 2
+    if Path(args.out).exists():
+        out(f"{args.out} already exists; choose another --out")
+        return 2
+    guide = (Path(__file__).with_name("docs") / "PLAN_GUIDE_FOR_AI.md").read_text(encoding="utf-8")
+    try:
+        Path(args.out).write_text(generate_plan(cloud, args.goal, guide=guide) + "\n", encoding="utf-8")
+    except LLMError as e:
+        out(f"Planning failed: {e}")
+        return 3
+    out(f"Wrote {args.out}. Read it, then: codeagent run {args.out} --workspace ~/agent-projects/<name>")
+    return 0
 
 
 def cmd_doctor(args, out, **_):
@@ -4240,7 +4339,7 @@ def cmd_build(args, out, *, llm_factory, guard_factory, **_):
             for st in plan.steps:
                 for w in lint_step(st):
                     log(f"note: {plan.title} / {st.title}: {w}")
-            runner = Runner(cfg, plan, ws, llm, guard=guard_factory(cfg, ws.root) if guard_factory else None, log=log,
+            runner = Runner(cfg, plan, ws, llm, cloud=make_cloud(cfg), guard=guard_factory(cfg, ws.root) if guard_factory else None, log=log,
                             should_stop=stopper, live=LivePrinter() if args.live else None, branch=branch, plan_path=plan_path)
             report = runner.run()
             out(report.summary())
@@ -4391,7 +4490,7 @@ def cmd_run(args, out, *, llm_factory, guard_factory, **_):
     stopper = _Stopper()
     stopper.install()
     try:
-        runner = Runner(cfg, plan, ws, llm_factory(cfg),
+        runner = Runner(cfg, plan, ws, llm_factory(cfg), cloud=make_cloud(cfg),
                         guard=guard_factory(cfg, ws.root) if guard_factory else None,
                         log=log, should_stop=stopper, live=LivePrinter() if args.live else None)
         report = runner.run()
@@ -4419,6 +4518,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--out"); sp.add_argument("--force", action="store_true")
     sp = sub.add_parser("check", help="validate a plan without running it")
     sp.add_argument("plan")
+    sp = sub.add_parser("plan", help="let the cloud model write a plan from a short description")
+    sp.add_argument("goal")
+    sp.add_argument("--out", default="plan.json")
     sp = sub.add_parser("doctor", help="check model server, model, git and system resources")
     sp = sub.add_parser("smoke", help="test whether the model follows the output format")
     sp.add_argument("--tries", type=int, default=5)
@@ -4450,7 +4552,7 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-COMMANDS = {"template": cmd_template, "check": cmd_check, "doctor": cmd_doctor,
+COMMANDS = {"plan": cmd_plan, "template": cmd_template, "check": cmd_check, "doctor": cmd_doctor,
             "smoke": cmd_smoke, "run": cmd_run, "consolidate": cmd_consolidate, "build": cmd_build, "fix": cmd_fix,
             "setup": cmd_setup, "whoami": cmd_whoami}
 

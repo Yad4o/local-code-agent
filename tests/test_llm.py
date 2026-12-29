@@ -9,6 +9,7 @@ MSGS = [{"role": "system", "content": "be brief"}, {"role": "user", "content": "
 
 def cfg_for(stub, **kw):
     kw.setdefault("base_url", stub.url)
+    kw.setdefault("think", True)       # these tests cover the thinking path; the default is off
     return Config(**kw)
 
 
